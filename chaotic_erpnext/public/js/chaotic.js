@@ -41,8 +41,24 @@
         const data = await response.json().catch(() => ({}));
         if (response.status === 429) throw new Error(MESSAGES.rate_limited);
         if (response.status === 403) throw new Error("Your access has expired. Start again.");
-        if (!response.ok || !data.message) throw new Error("The site could not complete the request.");
+        if (!response.ok || !data.message) {
+            // Show the site's own explanation and status, so a fault can be found.
+            const reason = serverReason(data);
+            throw new Error("The site could not complete the request (error " + response.status + ")" +
+                (reason ? ": " + reason : "."));
+        }
         return data.message;
+    }
+
+    function serverReason(data) {
+        try {
+            const text = JSON.parse(data._server_messages || "[]")
+                .map((item) => JSON.parse(item).message).join(" ");
+            return text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() ||
+                (data.exc_type ? String(data.exc_type) : "");
+        } catch (error) {
+            return data.exc_type ? String(data.exc_type) : "";
+        }
     }
 
     function succeed(result) {
@@ -170,15 +186,28 @@
             view("chaotic-request");
         }
 
+        let watcher = null;
+
         async function showAgent() {
             const status = await agentStatus();
             show("chaotic-agent-ok", !!status);
             show("chaotic-agent-missing", !status);
+            if (status && watcher) {
+                clearInterval(watcher);
+                watcher = null;
+            }
+            if (!status && !watcher) {
+                // The page notices the install by itself; no button to press.
+                watcher = setInterval(showAgent, 3000);
+            }
             if (!status) {
                 byId("chaotic-install-command").textContent =
                     "powershell -ExecutionPolicy Bypass -File .\\install.ps1 -Origin " + window.location.origin;
-                const checksum = await fetch(ASSETS + "agent/chaotic-agent.zip.sha256", { cache: "no-store" });
-                byId("chaotic-agent-hash").textContent = checksum.ok ? (await checksum.text()).split(" ")[0] : "";
+                for (const [file, id] of [["chaotic-agent-setup.exe", "chaotic-agent-hash"],
+                                          ["chaotic-agent.zip", "chaotic-zip-hash"]]) {
+                    const checksum = await fetch(ASSETS + "agent/" + file + ".sha256", { cache: "no-store" });
+                    byId(id).textContent = checksum.ok ? (await checksum.text()).split(" ")[0] : "";
+                }
             }
         }
 
@@ -293,7 +322,25 @@
         }
     }
 
+    /* Show/hide buttons next to password boxes. */
+    function initReveal() {
+        for (const [inputId, buttonId] of [
+            ["chaotic-password", "chaotic-reveal-password"],
+            ["chaotic-new-password", "chaotic-reveal-new"],
+            ["chaotic-repeat-password", "chaotic-reveal-repeat"],
+        ]) {
+            const input = byId(inputId), button = byId(buttonId);
+            if (!input || !button) continue;
+            button.addEventListener("click", () => {
+                const hidden = input.type === "password";
+                input.type = hidden ? "text" : "password";
+                button.textContent = hidden ? "Hide" : "Show";
+            });
+        }
+    }
+
     document.addEventListener("DOMContentLoaded", () => {
+        initReveal();
         if (byId("chaotic-login-form")) initLogin();
         if (byId("chaotic-request-form")) initDevices();
     });

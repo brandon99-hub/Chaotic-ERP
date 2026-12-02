@@ -19,5 +19,6 @@ recursive-include chaotic_erpnext *.txt
 recursive-include chaotic_erpnext *.wasm
 recursive-include chaotic_erpnext *.zkey
 recursive-include chaotic_erpnext *.zip
+recursive-include chaotic_erpnext *.exe
 recursive-include chaotic_erpnext *.sha256
 recursive-exclude chaotic_erpnext *.pyc

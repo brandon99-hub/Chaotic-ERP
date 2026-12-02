@@ -27,17 +27,29 @@
         <h5>1. Agent on this PC</h5>
         <p id="chaotic-agent-ok" class="text-success" style="display: none;">The agent is running.</p>
         <div id="chaotic-agent-missing" style="display: none;">
-            <p>The agent is not reachable. It is installed once per PC, needs Windows with TPM 2.0 and
-               Python 3.9 or newer, and no administrator rights.</p>
+            <p>This PC needs a small program, the <em>agent</em>, that lets this site use your PC's security
+               chip. It installs in one step, once per PC, on Windows with TPM 2.0. No administrator
+               rights and no Python are needed.</p>
             <ol>
-                <li><a href="/assets/chaotic_erpnext/agent/chaotic-agent.zip" download>Download the agent</a>
-                    and extract it.<br>
+                <li><a href="/assets/chaotic_erpnext/agent/chaotic-agent-setup.exe" download>Download the installer</a><br>
                     <span class="small text-muted">SHA-256: <code id="chaotic-agent-hash" style="word-break: break-all;"></code></span></li>
-                <li>In the extracted folder, run:<br><code id="chaotic-install-command" style="word-break: break-all;"></code></li>
-                <li><button type="button" id="chaotic-recheck" class="btn btn-sm btn-default">Check again</button></li>
+                <li>Open it. If Windows says <strong>"Windows protected your PC"</strong>, choose
+                    <strong>More info</strong>, then <strong>Run anyway</strong> (the installer is not
+                    code-signed yet).</li>
+                <li>That is all. This page notices the agent by itself within a few seconds.
+                    <button type="button" id="chaotic-recheck" class="btn btn-sm btn-default">Check now</button></li>
             </ol>
-            <p class="small text-muted">If it is installed but not found, allow this site to access apps on
-               this device in your browser.</p>
+            <p class="small text-muted">Installed but not found? Allow this site to access apps on this
+               device when your browser asks. To remove the agent: Settings, Apps, Installed apps.</p>
+            <details>
+                <summary class="small">Advanced: install from the source files instead (needs Python 3.9 or newer)</summary>
+                <p class="small" style="margin-top: 8px;">
+                    <a href="/assets/chaotic_erpnext/agent/chaotic-agent.zip" download>chaotic-agent.zip</a>,
+                    SHA-256 <code id="chaotic-zip-hash" style="word-break: break-all;"></code><br>
+                    Extract it and run in that folder:<br>
+                    <code id="chaotic-install-command" style="word-break: break-all;"></code>
+                </p>
+            </details>
         </div>
 
         <h5 style="margin-top: 24px;">2. Set up this PC</h5>
@@ -48,12 +60,18 @@
             </div>
             <div class="form-group">
                 <label for="chaotic-new-password">Chaotic password</label>
-                <input type="password" id="chaotic-new-password" class="form-control" autocomplete="current-password">
+                <div style="display: flex; gap: 8px;">
+                    <input type="password" id="chaotic-new-password" class="form-control" autocomplete="current-password" style="flex: 1;">
+                    <button type="button" id="chaotic-reveal-new" class="btn btn-default" style="min-width: 64px;">Show</button>
+                </div>
                 <small class="text-muted">First time: choose one, at least 12 characters.</small>
             </div>
             <div class="form-group">
                 <label for="chaotic-repeat-password">Repeat password</label>
-                <input type="password" id="chaotic-repeat-password" class="form-control" autocomplete="new-password">
+                <div style="display: flex; gap: 8px;">
+                    <input type="password" id="chaotic-repeat-password" class="form-control" autocomplete="new-password" style="flex: 1;">
+                    <button type="button" id="chaotic-reveal-repeat" class="btn btn-default" style="min-width: 64px;">Show</button>
+                </div>
                 <small class="text-muted">Only when choosing a new password.</small>
             </div>
             <button type="submit" id="chaotic-enroll-button" class="btn btn-primary">Set up this PC</button>
