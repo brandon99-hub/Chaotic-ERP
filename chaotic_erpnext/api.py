@@ -1,219 +1,223 @@
+"""
+Browser-facing methods of the Chaotic login.
+
+This app is the authority's only client. It decides who is asking:
+  * device management: whoever opened a one-time link sent to the user's email;
+  * login: the user named by the authority after both proofs verified.
+The user is never taken from a request parameter once that is established.
+
+Site config keys: chaotic_api_url, chaotic_api_key.
+"""
+
+import hashlib
+import json
+import secrets
+
 import frappe
 import requests
-import json
-import time # Use standard Python time for reliability
-from frappe.auth import LoginManager
 from frappe import _
+from frappe.rate_limiter import rate_limit
+from frappe.utils import get_url
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_proxy(endpoint, method="GET", data=None):
-    """Generic internal proxy with ngrok bypass and hardened logging."""
+LINK_SECONDS = 15 * 60
+SESSION_SECONDS = 15 * 60
+CHALLENGE_SECONDS = 5 * 60
+RESEND_SECONDS = 60
+
+# Administrator keeps Frappe's own password login only.
+EXCLUDED_USERS = ("Administrator", "Guest")
+DEVICE_PURPOSES = ("enroll", "reset")
+
+
+# -- helpers -----------------------------------------------------------------
+
+def _authority(method, path, payload=None, params=None):
+    base = frappe.conf.get("chaotic_api_url")
+    key = frappe.conf.get("chaotic_api_key")
+    if not base or not key:
+        frappe.throw(_("Chaotic login is not configured on this site."))
     try:
-        # Use str() casting to prevent TypeError on None
-        base_url = str(frappe.conf.get("chaotic_api_url") or "http://localhost:8088")
-        safe_endpoint = str(endpoint or "")
-        url = f"{base_url.rstrip('/')}{safe_endpoint}"
-        
-        headers = {
-            "ngrok-skip-browser-warning": "69420",
-            "Content-Type": "application/json"
-        }
-        
-        if method == "POST":
-            response = requests.post(url, json=data, headers=headers, timeout=15)
-        else:
-            response = requests.get(url, params=data, headers=headers, timeout=15)
-        
-        try:
-            return response.json()
-        except ValueError:
-            error_preview = (response.text or "")[:200].replace('\n', ' ')
-            frappe.log_error(f"Chaotic Bridge [HTML {response.status_code}]: {error_preview}", "Chaotic Bridge Error")
-            return {"success": False, "message": f"Bridge Returned HTML {response.status_code}"}
+        response = requests.request(
+            method, base.rstrip("/") + path, json=payload, params=params, timeout=30,
+            headers={"X-Chaotic-Key": key, "ngrok-skip-browser-warning": "1"},
+        )
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        return {"success": False, "error": "unavailable"}
+    if response.status_code >= 400:
+        return {"success": False, "error": data.get("error") or "unavailable"}
+    return data
 
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Chaotic Bridge Internal Failure")
-        raise
 
-# --- WHITELISTED PROXIES (Used by Javascript) ---
+def _eligible_user(name):
+    """The enabled Frappe user with this name, or None."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    user = frappe.db.get_value("User", {"name": name.strip(), "enabled": 1}, "name")
+    return None if not user or user in EXCLUDED_USERS else user
 
-@frappe.whitelist(allow_guest=True)
-def get_chaotic_g0():
-    return chaotic_proxy("/api/register/g0", "GET")
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_get_challenge(user_id, device_id):
-    return chaotic_proxy("/api/auth/challenge", "POST", {"user_id": user_id, "device_id": device_id})
+def _digest(value):
+    return hashlib.sha256(str(value or "").encode()).hexdigest()
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_get_user_devices(user_id):
-    return chaotic_proxy(f"/api/devices/user/{user_id}", "GET")
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_get_device_info(device_id):
-    return chaotic_proxy(f"/api/devices/{device_id}", "GET")
-
-@frappe.whitelist(allow_guest=True)
-def chaotic_get_attestation(user_id, device_id, nonce, srs_id="default_srs_v1"):
-    return chaotic_proxy("/api/devices/attest", "POST", {
-        "user_id": user_id, 
-        "device_id": device_id, 
-        "nonce": str(nonce),
-        "timestamp": int(time.time()),
-        "srs_id": srs_id
-    })
-
-@frappe.whitelist(allow_guest=True)
-def chaotic_rename_device(device_id, new_alias):
-    return chaotic_proxy("/api/devices/rename", "POST", {"device_id": device_id, "new_alias": new_alias})
-
-@frappe.whitelist(allow_guest=True)
-def chaotic_initiate_remote(user_id, device_id, site_origin):
-    return chaotic_proxy("/api/auth/initiate_remote", "POST", {
-        "user_id": user_id, 
-        "device_id": device_id, 
-        "site_origin": site_origin
-    })
-
-@frappe.whitelist(allow_guest=True)
-def chaotic_poll_remote(challenge_id):
-    return chaotic_proxy(f"/api/auth/poll_remote/{challenge_id}", "GET")
-
-@frappe.whitelist(allow_guest=True)
-def chaotic_signup(full_name, email, device_id, g0, Y, password=None):
-    """
-    Synchronized signup that supports linking existing Frappe users to Chaotic IDs.
-    Idempotent and safe for multi-service architectures.
-    """
-    # 1. Register/Link with Local Authority via Bridge
-    authority_res = chaotic_proxy("/api/register", "POST", {
-        "hr_id": email,
-        "g0": g0,
-        "Y": Y,
-        "device_id": device_id
-    })
-
-    if not authority_res.get("success"):
-        return {"success": False, "message": authority_res.get("detail", "Authority Registration Failed")}
-
-    # 2. Check for existing Frappe User
-    user_exists = frappe.db.exists("User", email)
-    
+def _json(value):
+    if not isinstance(value, str):
+        return value
     try:
-        if not user_exists:
-            # Create new Frappe User if they don't exist
-            name_parts = (full_name or "").strip().split(" ", 1)
-            first_name = name_parts[0] or email.split("@")[0]
-            last_name = name_parts[1] if len(name_parts) > 1 else ""
+        return json.loads(value)
+    except ValueError:
+        frappe.throw(_("Invalid request."))
 
-            user = frappe.get_doc({
-                "doctype": "User",
-                "email": email,
-                "first_name": first_name,
-                "last_name": last_name,
-                "send_welcome_email": 0,
-                "enabled": 1,
-                "new_password": password or frappe.generate_hash(email, 16),
-                "roles": [{"role": "System Manager"}]
-            })
-            user.insert(ignore_permissions=True)
-            frappe.db.commit()
-            sync_message = "Identity Created"
-        else:
-            # User exists — we are in "Link" mode
-            sync_message = "Identity Synchronized (Existing Account)"
-        
-        # 3. Always ensure ZK commitment fields are updated on the Frappe record
-        try:
-            frappe.db.set_value("User", email, {
-                "chaotic_g0": str(g0),
-                "chaotic_y": str(Y)
-            }, update_modified=False)
-            frappe.db.commit()
-        except Exception:
-            # Custom fields not provisioned yet — non-fatal as Authority has the data
-            frappe.log_error(frappe.get_traceback(), "Chaotic ZK Field Sync Failure")
 
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Chaotic Signup - Sync Failure")
-        return {"success": False, "message": "Authority updated, but Frappe synchronization failed. Check logs."}
+def _answer(challenge_id, proof, public_signals, quote):
+    return {
+        "challenge_id": str(challenge_id or ""),
+        "proof": _json(proof),
+        "public_signals": _json(public_signals),
+        "quote": _json(quote),
+    }
 
-    return {"success": True, "message": sync_message, "linked": user_exists}
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_verify(login, proof, attestation_quote, nonce, timestamp, public_signals=None, device_id=None):
-    """Bridge for hardware-attested verification. Force-parses JSON to avoid 422 errors."""
-    
-    # Force parse complex types
-    try:
-        if isinstance(proof, str): proof = json.loads(proof)
-        if isinstance(public_signals, str): public_signals = json.loads(public_signals)
-        if isinstance(attestation_quote, str): attestation_quote = json.loads(attestation_quote)
-    except Exception:
-        pass
+def _session_user(session):
+    """The user who confirmed an emailed link, or refuse."""
+    user = frappe.cache().get_value("chaotic_session:" + _digest(session), expires=True) if session else None
+    if not user or not _eligible_user(user):
+        frappe.throw(_("Open the link from your email again."), frappe.PermissionError)
+    return user
 
-    authority_res = chaotic_proxy("/api/auth/verify", "POST", {
-        "user_id": login,
-        "device_id": device_id or "AUTO",
-        "proof": proof,
-        "attestation": attestation_quote,
-        "nonce": int(nonce) if nonce else 0,
-        "timestamp": int(timestamp) if timestamp else 0,
-        "public_signals": public_signals or []
-    })
 
-    # The backend verify returns {"success": True, ...} — NOT {"status": "success"}
-    if authority_res.get("success") == True:
-        try:
-            # Compatible with all Frappe versions (v13, v14, v15)
-            login_manager = LoginManager()
-            login_manager.login_as(login)
-        except Exception:
-            # Fallback: directly set the session user (Frappe v15+ compatible)
-            try:
-                frappe.set_user(login)
-            except Exception:
-                frappe.log_error(frappe.get_traceback(), "Chaotic Login Session Error")
-                return {"success": False, "message": "Session creation failed. Check Frappe error logs."}
+# -- emailed link ------------------------------------------------------------
 
-        # Return pure JSON — Frappe handles the session cookie automatically
-        frappe.response["type"] = "json"
-        return {"success": True, "message": "Authenticated", "redirect": "/app"}
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=10, seconds=60 * 60)
+def request_device_link(email=None):
+    if isinstance(email, str) and email.strip():
+        # In the background, so the response time does not reveal whether the
+        # account exists.
+        frappe.enqueue(_send_device_link, queue="short", email=email.strip().lower())
+    return {"success": True, "message": _("If that account exists, a link has been emailed to it.")}
 
-    return {"success": False, "message": authority_res.get("error", authority_res.get("message", "Verification Failed"))}
 
-@frappe.whitelist(allow_guest=True)
-def chaotic_discover(device_id):
-    """Quickly check if this device is recognized by the local authority."""
-    try:
-        device_info = chaotic_proxy(f"/api/devices/{device_id}", "GET")
-        if device_info and device_info.get("user_id"):
-            return {
-                "success": True, 
-                "user_id": device_info["user_id"],
-                "full_name": device_info.get("machine_alias", "Recognized Machine")
-            }
-    except:
-        pass
-    return {"success": False}
+def _send_device_link(email):
+    user = _eligible_user(email)
+    if not user:
+        return
+    cache = frappe.cache()
+    recent = "chaotic_sent:" + _digest(user)
+    if cache.get_value(recent, expires=True):
+        return
+    cache.set_value(recent, 1, expires_in_sec=RESEND_SECONDS)
+
+    token = secrets.token_urlsafe(32)
+    cache.set_value("chaotic_link:" + _digest(token), user, expires_in_sec=LINK_SECONDS)
+    # After "#", the token is not sent to servers or written to their logs.
+    url = get_url("/chaotic-devices") + "#token=" + token
+    frappe.sendmail(
+        recipients=[user],
+        subject=_("Manage your sign-in devices"),
+        message=(
+            _("Use this link within 15 minutes to manage the PCs that can sign in as you.")
+            + f' <p><a href="{url}">' + _("Open My devices") + "</a></p>"
+            + _("If you did not ask for this, ignore this email.")
+        ),
+        now=True,
+    )
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=30, seconds=60 * 60)
+def confirm_device_link(token=None):
+    """Exchange a link (once) for a short device-management session."""
+    cache = frappe.cache()
+    key = "chaotic_link:" + _digest(token)
+    user = cache.get_value(key, expires=True)
+    # The delete succeeds for exactly one of two simultaneous requests.
+    if not user or not cache.delete(cache.make_key(key)) or not _eligible_user(user):
+        frappe.throw(_("This link is invalid or has expired."), frappe.PermissionError)
+
+    session = secrets.token_urlsafe(32)
+    cache.set_value("chaotic_session:" + _digest(session), user, expires_in_sec=SESSION_SECONDS)
+    return {"success": True, "session": session, "user": user}
+
+
+# -- device management -------------------------------------------------------
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def device_challenge(session=None, purpose=None):
+    user = _session_user(session)
+    if purpose not in DEVICE_PURPOSES:
+        frappe.throw(_("Invalid request."))
+    result = _authority("POST", "/api/challenge", {"user": user.lower(), "purpose": purpose})
+    if result.get("success"):
+        frappe.cache().set_value("chaotic_challenge:" + result["challenge_id"], user,
+                                 expires_in_sec=CHALLENGE_SECONDS)
+    return result
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def device_submit(session=None, purpose=None, challenge_id=None, proof=None,
+                  public_signals=None, quote=None, label=None):
+    """Enroll or re-enrol a PC, or reset the password."""
+    user = _session_user(session)
+    if purpose not in DEVICE_PURPOSES:
+        frappe.throw(_("Invalid request."))
+    if frappe.cache().get_value(f"chaotic_challenge:{challenge_id}", expires=True) != user:
+        frappe.throw(_("Please try again."), frappe.PermissionError)
+    body = _answer(challenge_id, proof, public_signals, quote)
+    body["label"] = str(label or "")[:64]
+    return _authority("POST", f"/api/{purpose}", body)
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def device_list(session=None):
+    user = _session_user(session)
+    return _authority("GET", "/api/devices", params={"user": user.lower()})
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def device_revoke(session=None, device_id=None):
+    user = _session_user(session)
+    return _authority("POST", "/api/devices/revoke",
+                      {"user": user.lower(), "device_id": str(device_id or "")})
+
+
+# -- sign in -----------------------------------------------------------------
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=100, seconds=60 * 60)
+def login_challenge(email=None):
+    if not isinstance(email, str) or not email.strip():
+        frappe.throw(_("Enter your email."))
+    # Unknown users get a challenge too; the authority answers uniformly.
+    return _authority("POST", "/api/challenge",
+                      {"user": email.strip().lower(), "purpose": "login"})
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=100, seconds=60 * 60)
+def login(challenge_id=None, proof=None, public_signals=None, quote=None):
+    result = _authority("POST", "/api/login", _answer(challenge_id, proof, public_signals, quote))
+    if not result.get("success"):
+        return {"success": False, "error": result.get("error", "denied")}
+
+    user = _eligible_user(result.get("user"))
+    if not user:
+        return {"success": False, "error": "denied"}
+    frappe.local.login_manager.login_as(user)
+    user_type = frappe.db.get_value("User", {"name": user, "enabled": 1}, "user_type")
+    return {"success": True, "redirect": "/me" if user_type == "Website User" else "/app"}
+
+
+# -- dashboard ---------------------------------------------------------------
 
 @frappe.whitelist()
 def get_chaotic_benchmarks():
-    """Returns analytics and comparison data for the Benchmark Dashboard."""
-    return chaotic_proxy("/api/benchmarks", "GET")
+    frappe.only_for("System Manager")
+    return _authority("GET", "/api/benchmarks")
+
 
 @frappe.whitelist()
 def get_chaotic_health():
-    """Bridge for the healthy status indicator on the dashboard."""
-    return chaotic_proxy("/api/health", "GET")
-
-@frappe.whitelist()
-def ensure_custom_fields():
-    """Self-healing: Ensures User DocType has ZK fields."""
-    from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
-    create_custom_fields({
-        "User": [
-            {"fieldname": "chaotic_g0", "label": "Chaotic G0 Seed", "fieldtype": "Data", "insert_after": "email"},
-            {"fieldname": "chaotic_y", "label": "Chaotic Y Commitment", "fieldtype": "Data", "insert_after": "chaotic_g0"}
-        ]
-    })
+    frappe.only_for("System Manager")
+    return _authority("GET", "/api/health")

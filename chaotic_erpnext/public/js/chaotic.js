@@ -1,0 +1,300 @@
+/*
+ * Chaotic sign-in and device management.
+ *
+ * The password never leaves this page: it is stretched with PBKDF2, and only a
+ * Groth16 proof about the result is sent. The local agent signs the same
+ * challenge, with this PC's boot measurements, using the TPM.
+ */
+(function () {
+    "use strict";
+
+    const SNARK_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+    const MIN_ITERATIONS = 600000;
+    const MIN_PASSWORD = 12;
+    const AGENT = "http://127.0.0.1:8765";
+    const ASSETS = "/assets/chaotic_erpnext/";
+    const SESSION_KEY = "chaotic_device_session";
+
+    const MESSAGES = {
+        denied: "That did not work. Check your email and password, and that this PC is set up.",
+        pcr_mismatch: "This PC's start-up state has changed since it was set up (for example after a " +
+            "firmware or boot update). Open My devices to set it up again.",
+        challenge_expired: "That took too long. Please try again.",
+        rate_limited: "Too many attempts. Wait a minute and try again.",
+        unavailable: "The sign-in service is not reachable right now.",
+        not_found: "That device was not found.",
+    };
+
+    // -- plumbing ---------------------------------------------------------
+
+    async function call(method, args) {
+        const response = await fetch("/api/method/chaotic_erpnext.api." + method, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Frappe-CSRF-Token": (window.frappe && window.frappe.csrf_token) || "",
+            },
+            body: JSON.stringify(args || {}),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 429) throw new Error(MESSAGES.rate_limited);
+        if (response.status === 403) throw new Error("Your access has expired. Start again.");
+        if (!response.ok || !data.message) throw new Error("The site could not complete the request.");
+        return data.message;
+    }
+
+    function succeed(result) {
+        if (!result.success) throw new Error(MESSAGES[result.error] || MESSAGES.denied);
+        return result;
+    }
+
+    async function agentStatus() {
+        try {
+            const response = await fetch(AGENT + "/status", { cache: "no-store" });
+            return response.ok ? await response.json() : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async function agentQuote(issued) {
+        let response;
+        try {
+            response = await fetch(AGENT + "/quote", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ challenge: issued.challenge, user: issued.user, purpose: issued.purpose }),
+            });
+        } catch (error) {
+            throw new Error("Cannot reach the Chaotic agent. Check that it is installed for this site " +
+                "and running, and that your browser allows this page to reach apps on this PC.");
+        }
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 409) throw new Error("This PC is not set up yet. Open My devices.");
+        if (!response.ok) throw new Error("The agent could not use the TPM: " + (data.detail || data.error));
+        return data;
+    }
+
+    // -- proofs -----------------------------------------------------------
+
+    async function deriveSecret(password, saltHex, iterations) {
+        const material = await crypto.subtle.importKey(
+            "raw", new TextEncoder().encode(password.normalize("NFKC")), "PBKDF2", false, ["deriveBits"]);
+        const salt = new Uint8Array(saltHex.match(/../g).map((pair) => parseInt(pair, 16)));
+        const bits = await crypto.subtle.deriveBits(
+            { name: "PBKDF2", hash: "SHA-256", salt: salt, iterations: Math.max(iterations, MIN_ITERATIONS) },
+            material, 256);
+        const hex = Array.from(new Uint8Array(bits), (b) => b.toString(16).padStart(2, "0")).join("");
+        return BigInt("0x" + hex) % SNARK_FIELD;
+    }
+
+    async function answer(issued, password) {
+        const quote = await agentQuote(issued);     // fails fast if the agent is missing
+        const secret = await deriveSecret(password, issued.salt, issued.kdf_iterations);
+        const result = await window.snarkjs.groth16.fullProve(
+            { X: secret.toString(), challenge: issued.binding_field },
+            ASSETS + "zk/auth.wasm", ASSETS + "zk/auth.zkey");
+        return {
+            challenge_id: issued.challenge_id,
+            proof: result.proof,
+            public_signals: result.publicSignals,
+            quote: quote,
+        };
+    }
+
+    // -- page helpers -----------------------------------------------------
+
+    const byId = (id) => document.getElementById(id);
+
+    function show(id, visible) {
+        byId(id).style.display = visible ? "" : "none";
+    }
+
+    function say(text, kind) {
+        const box = byId("chaotic-message");
+        box.textContent = text || "";
+        box.className = text ? "alert alert-" + (kind || "info") : "";
+    }
+
+    /* Run a button action once at a time, reporting failures on the page. */
+    async function busy(button, working, action) {
+        const label = button.textContent;
+        button.disabled = true;
+        button.textContent = working;
+        say("");
+        try {
+            await action();
+        } catch (error) {
+            say(error.message, "danger");
+        } finally {
+            button.disabled = false;
+            button.textContent = label;
+        }
+    }
+
+    // -- sign-in page -----------------------------------------------------
+
+    function initLogin() {
+        byId("chaotic-login-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            busy(byId("chaotic-login-button"), "Signing in…", async () => {
+                const email = byId("chaotic-email").value.trim();
+                const password = byId("chaotic-password").value;
+                const issued = succeed(await call("login_challenge", { email: email }));
+                const result = succeed(await call("login", await answer(issued, password)));
+                window.location.replace(result.redirect);
+            });
+        });
+    }
+
+    // -- My devices page --------------------------------------------------
+
+    function initDevices() {
+        const linkToken = new URLSearchParams(window.location.hash.slice(1)).get("token");
+        let session = sessionStorage.getItem(SESSION_KEY);
+        if (linkToken) {
+            history.replaceState(null, "", window.location.pathname);
+        }
+
+        function view(name) {
+            for (const id of ["chaotic-request", "chaotic-confirm", "chaotic-manage"]) {
+                show(id, id === name);
+            }
+        }
+
+        function endSession() {
+            sessionStorage.removeItem(SESSION_KEY);
+            session = null;
+            view("chaotic-request");
+        }
+
+        async function showAgent() {
+            const status = await agentStatus();
+            show("chaotic-agent-ok", !!status);
+            show("chaotic-agent-missing", !status);
+            if (!status) {
+                byId("chaotic-install-command").textContent =
+                    "powershell -ExecutionPolicy Bypass -File .\\install.ps1 -Origin " + window.location.origin;
+                const checksum = await fetch(ASSETS + "agent/chaotic-agent.zip.sha256", { cache: "no-store" });
+                byId("chaotic-agent-hash").textContent = checksum.ok ? (await checksum.text()).split(" ")[0] : "";
+            }
+        }
+
+        function deviceRow(device) {
+            const row = document.createElement("li");
+            row.className = "list-group-item d-flex justify-content-between align-items-center";
+            const text = document.createElement("div");
+            const name = document.createElement("strong");
+            name.textContent = device.label;                // never as HTML
+            const detail = document.createElement("div");
+            detail.className = "text-muted small";
+            const used = device.last_seen ? "last sign-in " + new Date(device.last_seen).toLocaleString()
+                : "never used to sign in";
+            detail.textContent = (device.status === "active" ? "Active" : "Revoked") + " · " + used +
+                " · " + device.device_id.slice(0, 8);
+            text.append(name, detail);
+            row.append(text);
+
+            if (device.status === "active") {
+                const button = document.createElement("button");
+                button.className = "btn btn-sm btn-danger";
+                button.textContent = "Revoke";
+                button.addEventListener("click", () => {
+                    if (!window.confirm("Stop \"" + device.label + "\" from signing in?")) return;
+                    busy(button, "Revoking…", async () => {
+                        succeed(await call("device_revoke", { session: session, device_id: device.device_id }));
+                        await loadDevices();
+                        say("Device revoked.", "success");
+                    });
+                });
+                row.append(button);
+            }
+            return row;
+        }
+
+        async function loadDevices() {
+            const result = succeed(await call("device_list", { session: session }));
+            const list = byId("chaotic-devices");
+            list.replaceChildren(...result.devices.map(deviceRow));
+            show("chaotic-no-devices", result.devices.length === 0);
+        }
+
+        async function openManage() {
+            view("chaotic-manage");
+            await showAgent();
+            await loadDevices();
+        }
+
+        async function submit(purpose) {
+            const password = byId("chaotic-new-password").value;
+            const repeat = byId("chaotic-repeat-password").value;
+            const label = byId("chaotic-label").value.trim();
+            if (!password) throw new Error("Enter your Chaotic password.");
+
+            const issued = succeed(await call("device_challenge", { session: session, purpose: purpose }));
+            if (purpose === "reset" || !issued.registered) {
+                if (password.length < MIN_PASSWORD) {
+                    throw new Error("Choose a password of at least " + MIN_PASSWORD + " characters.");
+                }
+                if (password !== repeat) {
+                    throw new Error("You are choosing a new password: type it again in the second box.");
+                }
+            }
+            const body = await answer(issued, password);
+            succeed(await call("device_submit",
+                Object.assign({ session: session, purpose: purpose, label: label }, body)));
+            byId("chaotic-new-password").value = "";
+            byId("chaotic-repeat-password").value = "";
+            await loadDevices();
+            say(purpose === "reset" ? "Password reset. Only this PC can sign in now."
+                : "This PC is set up. You can sign in with it.", "success");
+        }
+
+        byId("chaotic-request-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            busy(byId("chaotic-request-button"), "Sending…", async () => {
+                const result = await call("request_device_link", { email: byId("chaotic-link-email").value.trim() });
+                say(result.message, "success");
+            });
+        });
+        byId("chaotic-confirm-button").addEventListener("click", () => {
+            busy(byId("chaotic-confirm-button"), "Opening…", async () => {
+                const result = await call("confirm_device_link", { token: linkToken });
+                session = result.session;
+                sessionStorage.setItem(SESSION_KEY, session);
+                byId("chaotic-user").textContent = result.user;
+                sessionStorage.setItem(SESSION_KEY + "_user", result.user);
+                await openManage();
+            });
+        });
+        byId("chaotic-enroll-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            busy(byId("chaotic-enroll-button"), "Setting up…", () => submit("enroll"));
+        });
+        byId("chaotic-reset-button").addEventListener("click", () => {
+            if (!window.confirm("Reset your password and revoke every other PC?")) return;
+            busy(byId("chaotic-reset-button"), "Resetting…", () => submit("reset"));
+        });
+        byId("chaotic-recheck").addEventListener("click", showAgent);
+        byId("chaotic-finish").addEventListener("click", endSession);
+
+        if (linkToken) {
+            view("chaotic-confirm");
+        } else if (session) {
+            byId("chaotic-user").textContent = sessionStorage.getItem(SESSION_KEY + "_user") || "";
+            openManage().catch((error) => {
+                endSession();
+                say(error.message, "danger");
+            });
+        } else {
+            view("chaotic-request");
+        }
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+        if (byId("chaotic-login-form")) initLogin();
+        if (byId("chaotic-request-form")) initDevices();
+    });
+})();
