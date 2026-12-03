@@ -14,6 +14,9 @@
     const AGENT = "http://127.0.0.1:8765";
     const ASSETS = "/assets/chaotic_erpnext/";
     const SESSION_KEY = "chaotic_device_session";
+    // Fingerprint of the circuit files, set by the page; keeps cached copies honest.
+    const CIRCUIT_VERSION = (document.currentScript && document.currentScript.dataset.version) || "";
+    const circuitUrl = (name) => ASSETS + "zk/" + name + (CIRCUIT_VERSION ? "?v=" + CIRCUIT_VERSION : "");
 
     const MESSAGES = {
         denied: "That did not work. Check your email and password, and that this PC is set up.",
@@ -111,7 +114,7 @@
         const secret = await deriveSecret(password, issued.salt, issued.kdf_iterations);
         const result = await window.snarkjs.groth16.fullProve(
             { X: secret.toString(), challenge: issued.binding_field },
-            ASSETS + "zk/auth.wasm", ASSETS + "zk/auth.zkey");
+            circuitUrl("auth.wasm"), circuitUrl("auth.zkey"));
         return {
             challenge_id: issued.challenge_id,
             proof: result.proof,
