@@ -14,6 +14,7 @@
     const AGENT = "http://127.0.0.1:8765";
     const ASSETS = "/assets/chaotic_erpnext/";
     const SESSION_KEY = "chaotic_device_session";
+    const EMAIL_KEY = "chaotic_last_email";      // not secret; only prefills the sign-in form
     // Fingerprint of the circuit files, set by the page; keeps cached copies honest.
     const CIRCUIT_VERSION = (document.currentScript && document.currentScript.dataset.version) || "";
     const circuitUrl = (name) => ASSETS + "zk/" + name + (CIRCUIT_VERSION ? "?v=" + CIRCUIT_VERSION : "");
@@ -155,15 +156,38 @@
 
     // -- sign-in page -----------------------------------------------------
 
+    /* Frappe sends people to /login?redirect-to=/app/...; follow it only inside this site. */
+    function safeTarget(fallback) {
+        const wanted = new URLSearchParams(window.location.search).get("redirect-to");
+        return wanted && /^\/(?![\/\\])/.test(wanted) ? wanted : fallback;
+    }
+
+    function rememberedEmail(value) {
+        try {
+            if (value === undefined) return window.localStorage.getItem(EMAIL_KEY) || "";
+            window.localStorage.setItem(EMAIL_KEY, value);
+        } catch (error) {
+            /* storage blocked: the page still works, it just forgets the email */
+        }
+        return "";
+    }
+
     function initLogin() {
+        const emailBox = byId("chaotic-email");
+        const remembered = rememberedEmail();
+        if (remembered && !emailBox.value) {
+            emailBox.value = remembered;
+            byId("chaotic-password").focus && byId("chaotic-password").focus();
+        }
         byId("chaotic-login-form").addEventListener("submit", (event) => {
             event.preventDefault();
             busy(byId("chaotic-login-button"), "Signing in…", async () => {
-                const email = byId("chaotic-email").value.trim();
+                const email = emailBox.value.trim();
                 const password = byId("chaotic-password").value;
                 const issued = succeed(await call("login_challenge", { email: email }));
                 const result = succeed(await call("login", await answer(issued, password)));
-                window.location.replace(result.redirect);
+                rememberedEmail(email);
+                window.location.replace(safeTarget(result.redirect));
             });
         });
     }

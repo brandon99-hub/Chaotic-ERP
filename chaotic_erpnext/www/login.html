@@ -1,45 +1,53 @@
 {% extends "templates/web.html" %}
 
 {% block page_content %}
-<div class="login-content" style="max-width: 400px; margin: 80px auto; padding: 40px; background: white; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.05); border: 1px solid #f0f0f0;">
-    <div class="text-center" style="margin-bottom: 30px;">
-        <h2 style="color: #1a1a2e; font-family: 'Montserrat', sans-serif; font-weight: 700; font-size: 24px;">Login to Frappe</h2>
+<div class="login-content" style="max-width: 420px; margin: 60px auto; padding: 36px; background: white; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.05); border: 1px solid #f0f0f0;">
+    <div class="text-center" style="margin-bottom: 24px;">
+        <h2 style="color: #1a1a2e; font-weight: 700; font-size: 24px;">Login to Frappe</h2>
         <p style="color: #666; font-size: 14px;">Secure access powered by Chaotic</p>
     </div>
 
-    <!-- The Machine Identity Button -->
-    <div style="margin-bottom: 25px;">
-        <a href="/chaotic-auth" id="chaotic-login-btn" class="btn btn-block" style="background: #1a1a2e; color: white; padding: 12px; border-radius: 8px; font-weight: 600; transition: all 0.3s; display: block; text-align: center; text-decoration: none; border: 2px solid #1a1a2e;">
-            <span style="display: flex; align-items: center; justify-content: center; gap: 10px;">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: #d4af37;"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg>
-                Login with Secure Hardware
-            </span>
-        </a>
-    </div>
+    <div id="chaotic-message" role="alert"></div>
 
-    <div style="display: flex; align-items: center; margin-bottom: 25px;">
-        <hr style="flex-grow: 1; border: 0; border-top: 1px solid #eee;">
-        <span style="padding: 0 15px; color: #999; font-size: 12px; text-transform: uppercase; letter-spacing: 1px;">or use password</span>
-        <hr style="flex-grow: 1; border: 0; border-top: 1px solid #eee;">
-    </div>
-
-    <form class="form-signin" role="form">
-        <div class="form-group" style="margin-bottom: 15px;">
-            <input type="text" id="login_email" class="form-control" placeholder="Email Address" required autofocus style="padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+    <form id="chaotic-login-form">
+        <div class="form-group">
+            <label for="chaotic-email">Email</label>
+            <input type="email" id="chaotic-email" class="form-control" autocomplete="username" required>
         </div>
-        <div class="form-group" style="margin-bottom: 20px;">
-            <input type="password" id="login_password" class="form-control" placeholder="Password" required style="padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+        <div class="form-group">
+            <label for="chaotic-password">Chaotic password</label>
+            <div style="display: flex; gap: 8px;">
+                <input type="password" id="chaotic-password" class="form-control" autocomplete="current-password" required style="flex: 1;">
+                <button type="button" id="chaotic-reveal-password" class="btn btn-default" style="min-width: 64px;">Show</button>
+            </div>
         </div>
-        <button class="btn btn-block btn-primary btn-login" type="submit" style="padding: 12px; border-radius: 8px; font-weight: 600; background: #f8f9fa; color: #1a1a2e; border: 1px solid #ddd;">
-            Sign in
-        </button>
+        <button type="submit" id="chaotic-login-button" class="btn btn-block btn-primary btn-login">Sign in with this PC</button>
+        <p class="text-muted small" style="margin-top: 10px;">
+            Your password stays on this PC. The PC proves itself with its TPM.
+        </p>
     </form>
 
-    <div class="text-center" style="margin-top: 25px;">
-        <p style="font-size: 14px; color: #666;">First time on this PC? <a href="/chaotic-devices" style="color: #d4af37; font-weight: 600; text-decoration: none;">Set it up</a></p>
-    </div>
+    <p class="text-center small" style="margin-top: 18px;">
+        First time on this PC? <a href="/chaotic-devices">Set it up</a>
+    </p>
+
+    <details id="chaotic-frappe-login" style="margin-top: 18px;">
+        <summary class="small text-muted">Use my Frappe password instead</summary>
+        <form class="form-signin" role="form" style="margin-top: 12px;">
+            <div class="form-group">
+                <input type="text" id="login_email" class="form-control" placeholder="Email Address" autocomplete="username">
+            </div>
+            <div class="form-group">
+                <input type="password" id="login_password" class="form-control" placeholder="Password" autocomplete="current-password">
+            </div>
+            <button class="btn btn-block btn-default" type="submit">Sign in with Frappe password</button>
+        </form>
+    </details>
 </div>
 
+<script src="/assets/chaotic_erpnext/zk/snarkjs.min.js?v={{ asset_version('zk/snarkjs.min.js') }}"></script>
+<script src="/assets/chaotic_erpnext/js/chaotic.js?v={{ asset_version('js/chaotic.js') }}"
+        data-version="{{ asset_version('zk/auth.wasm') }}{{ asset_version('zk/auth.zkey') }}"></script>
 <script>
 frappe.ready(function() {
     $(".form-signin").on("submit", function(e) {
@@ -47,19 +55,16 @@ frappe.ready(function() {
         var email = $("#login_email").val();
         var password = $("#login_password").val();
 
-        if(!email || !password) {
+        if (!email || !password) {
             frappe.msgprint(__("Email and Password are required"));
             return;
         }
 
         frappe.call({
             method: "login",
-            args: {
-                usr: email,
-                pwd: password
-            },
+            args: { usr: email, pwd: password },
             callback: function(r) {
-                if(r.message == "Logged In") {
+                if (r.message == "Logged In") {
                     window.location.href = "/app";
                 }
             },
@@ -72,6 +77,5 @@ frappe.ready(function() {
 
 <style>
     body { background-color: #ffffff !important; }
-    #chaotic-login-btn:hover { background: #d4af37 !important; border-color: #d4af37 !important; color: #1a1a2e !important; }
 </style>
 {% endblock %}

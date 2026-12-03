@@ -26,5 +26,5 @@ repository). Browsers never talk to the authority directly.
 
 - An administrator creates the user. There is no public signup.
 - `/chaotic-devices`: set up a PC, revoke one, or reset the password.
-- `/chaotic-auth`: sign in.
+- `/login`: sign in (the old `/chaotic-auth` address redirects here).
 - `Administrator` cannot use Chaotic sign-in.
