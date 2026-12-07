@@ -29,6 +29,48 @@
         not_found: "That device was not found.",
     };
 
+    // -- timing (benchmark only) -----------------------------------------
+    // Off unless localStorage.chaotic_debug is "1". Sign-in timings are kept in
+    // localStorage.chaotic_timings on this browser only; nothing is sent anywhere.
+
+    const TIMINGS_KEY = "chaotic_timings";
+    const DEBUG = (() => {
+        try { return window.localStorage.getItem("chaotic_debug") === "1"; } catch (error) { return false; }
+    })();
+    let timing = null;      // phases of the sign-in in progress
+
+    async function measure(phase, work) {
+        if (!DEBUG || !timing) return work();
+        const started = performance.now();
+        try {
+            return await work();
+        } finally {
+            timing[phase] = Math.round(performance.now() - started);
+        }
+    }
+
+    function cacheState(name) {
+        // transferSize 0 means the file came from the browser cache.
+        const entry = performance.getEntriesByType("resource").filter((e) => e.name.includes(name)).pop();
+        return entry ? { bytes: entry.encodedBodySize, from_cache: entry.transferSize === 0 } : null;
+    }
+
+    function saveTiming() {
+        if (!DEBUG || !timing) return;
+        timing.zkey = cacheState("auth.zkey");
+        timing.wasm = cacheState("auth.wasm");
+        timing.at = new Date().toISOString();
+        timing.browser = navigator.userAgent;
+        try {
+            const all = JSON.parse(window.localStorage.getItem(TIMINGS_KEY) || "[]");
+            all.push(timing);
+            window.localStorage.setItem(TIMINGS_KEY, JSON.stringify(all));
+            console.table(all.map(({ zkey, wasm, browser, ...phases }) => phases));
+        } catch (error) {
+            /* storage full or blocked: timing is optional */
+        }
+    }
+
     // -- plumbing ---------------------------------------------------------
 
     async function call(method, args) {
@@ -111,11 +153,12 @@
     }
 
     async function answer(issued, password) {
-        const quote = await agentQuote(issued);     // fails fast if the agent is missing
-        const secret = await deriveSecret(password, issued.salt, issued.kdf_iterations);
-        const result = await window.snarkjs.groth16.fullProve(
+        // fails fast if the agent is missing
+        const quote = await measure("agent_quote_ms", () => agentQuote(issued));
+        const secret = await measure("kdf_ms", () => deriveSecret(password, issued.salt, issued.kdf_iterations));
+        const result = await measure("prove_ms", () => window.snarkjs.groth16.fullProve(
             { X: secret.toString(), challenge: issued.binding_field },
-            circuitUrl("auth.wasm"), circuitUrl("auth.zkey"));
+            circuitUrl("auth.wasm"), circuitUrl("auth.zkey")));
         return {
             challenge_id: issued.challenge_id,
             proof: result.proof,
@@ -184,8 +227,16 @@
             busy(byId("chaotic-login-button"), "Signing in…", async () => {
                 const email = emailBox.value.trim();
                 const password = byId("chaotic-password").value;
-                const issued = succeed(await call("login_challenge", { email: email }));
-                const result = succeed(await call("login", await answer(issued, password)));
+                timing = DEBUG ? {} : null;
+                const started = DEBUG ? performance.now() : 0;
+                const issued = succeed(await measure("challenge_call_ms",
+                    () => call("login_challenge", { email: email })));
+                const body = await answer(issued, password);
+                const result = succeed(await measure("login_call_ms", () => call("login", body)));
+                if (timing) {
+                    timing.total_ms = Math.round(performance.now() - started);
+                    saveTiming();
+                }
                 rememberedEmail(email);
                 window.location.replace(safeTarget(result.redirect));
             });
