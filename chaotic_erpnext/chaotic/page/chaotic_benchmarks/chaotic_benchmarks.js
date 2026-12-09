@@ -13,7 +13,8 @@ frappe.pages["chaotic-benchmarks"].on_page_load = function (wrapper) {
 	const DEBUG_KEY = "chaotic_debug";
 	const PHASES = [
 		["challenge_call_ms", "Ask the site for a challenge"],
-		["agent_quote_ms", "TPM quote from the PC agent"],
+		["agent_quote_ms", "PC agent: your Yes click plus the TPM quote"],
+		["confirm_ms", "Of that, waiting for your Yes click"],
 		["kdf_ms", "Password key derivation (PBKDF2)"],
 		["prove_ms", "Proof generation (WASM)"],
 		["login_call_ms", "Send the answer; site and authority check it"],
@@ -179,6 +180,63 @@ frappe.pages["chaotic-benchmarks"].on_page_load = function (wrapper) {
 		);
 	}
 
+	// PCs whose start-up state changed. Each was put on hold at a refused sign-in,
+	// and its user and the System Managers were emailed.
+	const PCR_MEANING = {
+		0: "firmware code",
+		1: "firmware settings",
+		2: "add-on firmware",
+		3: "add-on firmware settings",
+		7: "Secure Boot",
+	};
+
+	async function renderHeld() {
+		let devices = [];
+		try {
+			devices = ((await frappe.call({ method: "chaotic_erpnext.api.get_held_devices" })).message || {}).devices || [];
+		} catch (error) {
+			return;
+		}
+		const box = section(
+			"PCs on hold",
+			"A PC is put on hold when its start-up state no longer matches the one recorded at set-up. " +
+				"Release it only after the user confirms the PC was updated on purpose; the user must then set it up again."
+		);
+		if (!devices.length) {
+			$('<p class="text-muted"></p>').text("No PC is on hold.").appendTo(box);
+			return;
+		}
+		const tableEl = $('<table class="table table-bordered" style="max-width: 980px;"></table>').appendTo(box);
+		const head = $("<tr></tr>").appendTo($("<thead></thead>").appendTo(tableEl));
+		["User", "PC", "Changed", "On hold since", ""].forEach((text) => $("<th></th>").text(text).appendTo(head));
+		const body = $("<tbody></tbody>").appendTo(tableEl);
+		devices.forEach((device) => {
+			const row = $("<tr></tr>").appendTo(body);
+			const changed = (device.changed_pcrs || [])
+				.map((index) => "PCR " + index + " (" + (PCR_MEANING[index] || "other") + ")")
+				.join(", ");
+			[device.user, device.label, changed, device.held_at ? new Date(device.held_at).toLocaleString() : ""]
+				.forEach((value) => $("<td></td>").text(value).appendTo(row));
+			const cell = $("<td></td>").appendTo(row);
+			$('<button class="btn btn-default btn-xs"></button>')
+				.text("Release")
+				.on("click", () => {
+					frappe.confirm(
+						"Release " + device.label + " of " + device.user + "? Do this only if the user confirms the PC was updated on purpose.",
+						async () => {
+							const result = (await frappe.call({
+								method: "chaotic_erpnext.api.release_device",
+								args: { user: device.user, device_id: device.device_id },
+							})).message || {};
+							frappe.show_alert({ message: result.success ? "Released" : "Could not release: " + result.error, indicator: result.success ? "green" : "red" });
+							refresh();
+						}
+					);
+				})
+				.appendTo(cell);
+		});
+	}
+
 	async function refresh() {
 		target.empty();
 		let status = {};
@@ -194,6 +252,7 @@ frappe.pages["chaotic-benchmarks"].on_page_load = function (wrapper) {
 			/* shown below as unreachable; browser timings still work */
 		}
 
+		if (status.status === "healthy") await renderHeld();
 		renderBrowser(stats.average_login_ms);
 
 		if (status.status !== "healthy") {
@@ -204,6 +263,7 @@ frappe.pages["chaotic-benchmarks"].on_page_load = function (wrapper) {
 			["Verification key present", status.verification_key_present ? "yes" : "no"],
 			["Registered accounts", status.accounts],
 			["Active devices", status.active_devices],
+			["Devices on hold", status.held_devices],
 		]);
 		table(section("Sign-ins checked by the authority"), null, [
 			["Successful", stats.successful_logins],

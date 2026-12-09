@@ -10,6 +10,7 @@ Site config keys: chaotic_api_url, chaotic_api_key.
 """
 
 import hashlib
+import html
 import json
 import secrets
 
@@ -45,7 +46,10 @@ def _authority(method, path, payload=None, params=None):
     except (requests.RequestException, ValueError):
         return {"success": False, "error": "unavailable"}
     if response.status_code >= 400:
-        return {"success": False, "error": data.get("error") or "unavailable"}
+        failure = {"success": False, "error": data.get("error") or "unavailable"}
+        if isinstance(data.get("detail"), dict):
+            failure["detail"] = data["detail"]      # for this app only; never sent to browsers
+        return failure
     return data
 
 
@@ -77,6 +81,20 @@ def _answer(challenge_id, proof, public_signals, quote):
         "public_signals": _json(public_signals),
         "quote": _json(quote),
     }
+
+
+def _new_challenge(user, purpose, blinded):
+    """
+    The caller's address lets the authority limit each caller separately.
+    `blinded` is the browser's disguised password; the authority applies the
+    user's secret key to it (RFC 9497 OPRF) and sends it back as `evaluated`.
+    """
+    if not isinstance(blinded, str) or len(blinded) != 66:
+        frappe.throw(_("This page is out of date. Reload it and try again."))
+    client = str(getattr(frappe.local, "request_ip", None) or "")[:64]
+    return _authority("POST", "/api/challenge",
+                      {"user": user.lower(), "purpose": purpose, "client": client,
+                       "blinded": blinded})
 
 
 def _session_user(session):
@@ -144,11 +162,11 @@ def confirm_device_link(token=None):
 # -- device management -------------------------------------------------------
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
-def device_challenge(session=None, purpose=None):
+def device_challenge(session=None, purpose=None, blinded=None):
     user = _session_user(session)
     if purpose not in DEVICE_PURPOSES:
         frappe.throw(_("Invalid request."))
-    result = _authority("POST", "/api/challenge", {"user": user.lower(), "purpose": purpose})
+    result = _new_challenge(user, purpose, blinded)
     if result.get("success"):
         frappe.cache().set_value("chaotic_challenge:" + result["challenge_id"], user,
                                  expires_in_sec=CHALLENGE_SECONDS)
@@ -166,7 +184,13 @@ def device_submit(session=None, purpose=None, challenge_id=None, proof=None,
         frappe.throw(_("Please try again."), frappe.PermissionError)
     body = _answer(challenge_id, proof, public_signals, quote)
     body["label"] = str(label or "")[:64]
-    return _authority("POST", f"/api/{purpose}", body)
+    result = _authority("POST", f"/api/{purpose}", body)
+    if result.get("success") and result.get("baseline_changed"):
+        frappe.enqueue(_send_baseline_notice, queue="short", user=user,
+                       label=body["label"], changed=list(result["baseline_changed"]))
+    if not result.get("success"):
+        return {"success": False, "error": result.get("error", "denied")}
+    return result
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
@@ -182,16 +206,111 @@ def device_revoke(session=None, device_id=None):
                       {"user": user.lower(), "device_id": str(device_id or "")})
 
 
+# -- start-up state alarm ----------------------------------------------------
+
+PCR_MEANING = {
+    "0": "firmware (BIOS/UEFI) code",
+    "1": "firmware settings",
+    "2": "add-on firmware, such as a graphics or network card",
+    "3": "add-on firmware settings",
+    "7": "Secure Boot settings and keys",
+}
+
+
+def _system_managers():
+    """Enabled users with the System Manager role (Administrator is not emailed)."""
+    names = frappe.get_all("Has Role", filters={"role": "System Manager", "parenttype": "User"},
+                           pluck="parent")
+    return sorted({name for name in names if _eligible_user(name)})
+
+
+def _changed_list(changed):
+    items = "".join(f"<li>PCR {html.escape(str(index))}: "
+                    f"{html.escape(PCR_MEANING.get(str(index), 'other start-up measurement'))}</li>"
+                    for index in changed)
+    return f"<ul>{items}</ul>" if items else ""
+
+
+def _send_pcr_alert(user, label, device_id, changed, address):
+    """Once per hold: the user and the System Managers are told what changed."""
+    user = _eligible_user(user)
+    if not user:
+        return
+    pc = html.escape(str(label or "a PC"))
+    what = _changed_list(changed)
+    frappe.sendmail(
+        recipients=[user],
+        subject=_("Warning: a PC that signs in as you has changed"),
+        message=(
+            _("A sign-in from your PC \"{0}\" was refused because its start-up state has changed "
+              "since it was set up. These parts changed:").format(pc) + what
+            + "<p>" + _("This is normal after a firmware (BIOS) or Secure Boot update. If you did "
+                        "not just update this PC, stop using it and contact IT: someone may have "
+                        "tampered with it.") + "</p><p>"
+            + _("The PC is on hold. An administrator has been told and must release it before it "
+                "can be set up again.") + "</p>"
+        ),
+        now=True,
+    )
+    managers = [name for name in _system_managers() if name != user]
+    if managers:
+        frappe.sendmail(
+            recipients=managers,
+            subject=_("Chaotic: a PC was put on hold"),
+            message=(
+                _("The PC \"{0}\" of {1} reported a changed start-up state and is on hold. "
+                  "Changed:").format(pc, html.escape(user)) + what
+                + "<p>" + _("Sign-in address: {0}. Device: {1}.").format(
+                    html.escape(address or "unknown"), html.escape(str(device_id or ""))[:16])
+                + "</p><p>" + _("Check with the user that the PC was updated on purpose, then "
+                                "release it on the Auth Benchmarks page.") + "</p>"
+            ),
+            now=True,
+        )
+
+
+def _send_baseline_notice(user, label, changed):
+    """A known PC was set up again with different start-up values."""
+    user = _eligible_user(user)
+    if not user:
+        return
+    frappe.sendmail(
+        recipients=[user] + [name for name in _system_managers() if name != user],
+        subject=_("Chaotic: a PC was set up again with a new start-up state"),
+        message=(
+            _("The PC \"{0}\" of {1} was set up again, and its new start-up state differs here:")
+            .format(html.escape(str(label or "a PC")), html.escape(user))
+            + _changed_list(changed)
+            + "<p>" + _("If nobody updated this PC, contact IT.") + "</p>"
+        ),
+        now=True,
+    )
+
+
+@frappe.whitelist(methods=["POST"])
+def get_held_devices():
+    frappe.only_for("System Manager")
+    return _authority("GET", "/api/devices/held")
+
+
+@frappe.whitelist(methods=["POST"])
+def release_device(user=None, device_id=None):
+    """A System Manager lets a held PC be set up again."""
+    frappe.only_for("System Manager")
+    return _authority("POST", "/api/devices/release", {
+        "user": str(user or "").lower(), "device_id": str(device_id or ""),
+        "by": str(frappe.session.user)})
+
+
 # -- sign in -----------------------------------------------------------------
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=100, seconds=60 * 60)
-def login_challenge(email=None):
+def login_challenge(email=None, blinded=None):
     if not isinstance(email, str) or not email.strip():
         frappe.throw(_("Enter your email."))
     # Unknown users get a challenge too; the authority answers uniformly.
-    return _authority("POST", "/api/challenge",
-                      {"user": email.strip().lower(), "purpose": "login"})
+    return _new_challenge(email.strip(), "login", blinded)
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
@@ -199,7 +318,17 @@ def login_challenge(email=None):
 def login(challenge_id=None, proof=None, public_signals=None, quote=None):
     result = _authority("POST", "/api/login", _answer(challenge_id, proof, public_signals, quote))
     if not result.get("success"):
-        return {"success": False, "error": result.get("error", "denied")}
+        error = result.get("error", "denied")
+        detail = result.get("detail") or {}
+        if error == "pcr_mismatch":
+            if detail.get("alert"):
+                frappe.enqueue(_send_pcr_alert, queue="short", user=detail.get("user"),
+                               label=detail.get("label"), device_id=detail.get("device_id"),
+                               changed=list(detail.get("changed_pcrs") or []),
+                               address=str(getattr(frappe.local, "request_ip", None) or ""))
+            if not detail.get("held", True):
+                error = "set_up_again"      # released by an administrator: set it up again
+        return {"success": False, "error": error}
 
     user = _eligible_user(result.get("user"))
     if not user:

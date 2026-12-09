@@ -27,6 +27,9 @@
         <h5>1. Agent on this PC</h5>
         <p id="chaotic-agent-ok" class="text-success" style="display: none;">The agent is running.</p>
         <div id="chaotic-agent-missing" style="display: none;">
+            <p id="chaotic-agent-old" class="text-warning" style="display: none;">This PC has an older agent,
+               which signs without a PIN. Install the new one below: it replaces the old one, and the next
+               time you set up this PC it asks you to choose a PIN.</p>
             <p>This PC needs a small program, the <em>agent</em>, that lets this site use your PC's security
                chip. It installs in one step, once per PC, on Windows with TPM 2.0. No administrator
                rights and no Python are needed.</p>
@@ -90,6 +93,7 @@
 </div>
 
 <script src="/assets/chaotic_erpnext/zk/snarkjs.min.js?v={{ asset_version('zk/snarkjs.min.js') }}"></script>
+<script src="/assets/chaotic_erpnext/js/oprf.min.js?v={{ asset_version('js/oprf.min.js') }}"></script>
 <script src="/assets/chaotic_erpnext/js/chaotic.js?v={{ asset_version('js/chaotic.js') }}"
         data-version="{{ asset_version('zk/auth.wasm') }}{{ asset_version('zk/auth.zkey') }}"></script>
 {% endblock %}
